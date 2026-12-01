@@ -4,6 +4,10 @@ services:
     # gb10_inference 沒有安裝 SIGTERM handler，當 PID 1 時 kernel 會丟棄 SIGTERM，
     # docker stop 只能等滿 10s 後 SIGKILL。用 tini 當 PID 1 轉發訊號，關機 <1s。
     init: true
+    # Docker 預設 seccomp 封鎖 io_uring_setup（EPERM），v0.8.2 的 shard 預讀執行緒
+    # 會直接放棄、退回逐個 pread。實測載入 48 層 19s vs 13s，值這個代價。
+    security_opt:
+      - seccomp=unconfined
     ports:
       - "8888:8888"
     volumes:
@@ -11,6 +15,8 @@ services:
       # kv-spill 的 snapshot 跟著 repo 走，不進 git。容器是 root，檔案會是 root 擁有。
       - "./velo-spill:/spill"
       - "./chat_template.zh_tw.jinja:/chat_template.jinja:ro"
+      # CUDA JIT cache。不掛的話每次重建容器都重編一次（約 233 MB、55 秒）。
+      - "velo-jit:/root/.nv"
     gpus: all
     environment:
       CUDA_DISABLE_PERF_BOOST: "1"
@@ -75,3 +81,7 @@ services:
       retries: 3
       start_period: 15m
     restart: unless-stopped
+
+volumes:
+  # CUDA JIT cache 跨容器保留；換 image 版本時 key 會變，第一次開機會重編。
+  velo-jit:

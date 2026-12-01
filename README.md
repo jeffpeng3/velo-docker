@@ -24,6 +24,8 @@ docker run -d --name velo --gpus all -p 9000:9000 \
 - `--model-dir` 用 HF repo id 時必須寫成 `--model-dir <id>` 兩個參數，`--model-dir=<id>` 不會觸發解析。`--hf-cache` 要指到含 `models--*` 的 `hub` 目錄
 - `--gpu-wait=hybrid` 從 v0.8.0 起已覆蓋 EXL3 的 stream wait，v0.8.1 補完剩下的三個點，v0.8.2 沿用；`velogb10_gpu_wait_hybrid_waits_total` 應該大於 0
 - v0.8.2 的 binary 直接 link `libmlx5.so.1`（Velo-Fabric RoCEv2 的 verbs provider），image 已裝 `libmlx5-1`。自己重包時漏掉只會在真有 GPU 的機器上炸，因為連結器會先報缺 `libcuda.so.1`
+- Docker 預設 seccomp 讓 `io_uring_setup` 直接回 EPERM，v0.8.2 的 shard 預讀執行緒會靜默放棄、退回逐個 pread。compose 因此設 `seccomp=unconfined`，代價是失去 seccomp 過濾
+- `/root/.nv` 掛 named volume `velo-jit` 保留 CUDA JIT cache。不掛的話每次重建容器都重編一次（約 233 MB、55 秒）
 
 ## 目前 profile（v0.8.2）
 
@@ -44,6 +46,24 @@ docker run -d --name velo --gpus all -p 9000:9000 \
 | `--copy-span-prefill` | `on` | 複製段落用 chunked prefill 驗證，near-tie 輸出可能不同；複製的文字本身不變 |
 
 `velo-spill/` 已加進 `.gitignore`。容器是 root，snapshot 檔會是 root 擁有；換模型或換 `--kv-cache` 格式時先清空再開。
+
+## 開機時間
+
+`stage weights done` 這行包含 CUDA JIT 編譯，不是純載入。實測 8 lane 1M profile：
+
+| 階段 | 時間 |
+|---|---|
+| CUDA JIT（`/root/.nv` 沒保留） | 約 55 s |
+| 48 層 53 GB weights（ShardReader + io_uring） | 13–19 s |
+| PLE 128 shard 掃描 + kv-vmm + dense-resident | 約 19 s |
+
+| 條件 | `stage weights done` | 到 SERVING |
+|---|---|---|
+| 冷 JIT、io_uring 被封 | 91–98 s | 101–108 s |
+| 暖 JIT、io_uring 被封 | 39.9 s | |
+| 暖 JIT、io_uring 可用 | 33.0 s | 43.8 s |
+
+所以 `stage weights done` 變慢時，先看 `/root/.nv` 有沒有掛 volume，不要先懷疑磁碟；這台 NVMe 的 `dd iflag=direct` 是 4.1 GB/s。
 
 ## 驗證
 
