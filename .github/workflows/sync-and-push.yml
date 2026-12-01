@@ -114,6 +114,22 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
 
+      - name: Dependency check
+        run: |
+          set -euo pipefail
+          IMG="${{ steps.tags.outputs.image }}:${{ needs.resolve.outputs.version }}"
+          # 動態連結器只會報第一個缺的 .so，所以不能靠 --help 的錯誤訊息判斷。
+          # 這裡只放行 runtime 才注入的 driver lib，其他缺任何一個都算失敗。
+          MISSING="$(docker run --rm --entrypoint bash "$IMG" -c \
+            'ldd /opt/velogb10/gb10_inference' \
+            | grep 'not found' | grep -vE 'libcuda\.so|libnvidia' || true)"
+          if [ -n "$MISSING" ]; then
+            echo "$MISSING"
+            echo "DEPS_FAIL: missing libraries other than the driver"
+            exit 1
+          fi
+          echo "DEPS_OK"
+
       - name: Smoke test
         run: |
           set +e

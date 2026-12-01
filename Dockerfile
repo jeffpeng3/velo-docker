@@ -11,11 +11,14 @@ LABEL org.opencontainers.image.description="veloGB10 single-node inference, repa
 # libcuda.so.1 由 NVIDIA Container Toolkit 在 runtime 掛載，不包進 image。
 # 其餘 ldd 實測需要的：cudart/cublas/cublasLt/curand/nvrtc 由 cuda-libs stage 拷貝，
 # ibverbs/nl/lzma/stdc++ 由 apt 提供。
+# v0.8.2 起 binary 直接 link libmlx5.so.1（Velo-Fabric RoCEv2 的 verbs provider）。
+# 少了它只會在真正有 GPU 的機器上炸：CI runner 沒 driver，先撞 libcuda 就通過了 smoke。
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates \
     libibverbs1 \
     liblzma5 \
+    libmlx5-1 \
     libnl-3-200 \
     libnl-route-3-200 \
     libstdc++6 \
