@@ -1,6 +1,6 @@
 services:
   velo:
-    image: ghcr.io/jeffpeng3/velo-docker:v0.7.9
+    image: ghcr.io/jeffpeng3/velo-docker:v0.8.1
     # gb10_inference 沒有安裝 SIGTERM handler，當 PID 1 時 kernel 會丟棄 SIGTERM，
     # docker stop 只能等滿 10s 後 SIGKILL。用 tini 當 PID 1 轉發訊號，關機 <1s。
     init: true
@@ -8,6 +8,8 @@ services:
       - "8888:8888"
     volumes:
       - "${HOME}/.cache/huggingface/hub:/hf:ro"
+      # kv-spill 的 snapshot 跟著 repo 走，不進 git。容器是 root，檔案會是 root 擁有。
+      - "./velo-spill:/spill"
       - "./chat_template.zh_tw.jinja:/chat_template.jinja:ro"
     gpus: all
     environment:
@@ -20,22 +22,48 @@ services:
       # --chat-template 只讀給定路徑，不會相對 model dir；用 repo 內的檔案，避免 snapshot hash。
       - --chat-template=/chat_template.jinja
       - --port=8888
-      - --max-batch=2
-      # 524288 = 模型原生 262144 × rope yarn 2.0。兩個 flag 必須成對，少一個會被 clamp 回 262144。
-      - --max-seq-len=524288
-      - --rope-yarn-factor=2.0
+      # lazy 只留 lane 的虛擬位址，實體 2 MiB 頁從共用池配。
+      # full 會把 8 x 1M 全部映射，開不起來。
+      - --kv-pool=lazy
+      # q4k 約 11.6 KB/token；pool 13 GB 時，一條 1M 佔 11.65 GB，其餘 idle lane
+      # 只保留 VMM_FLOOR_ROWS 4096 + margin 1024 行（每條約 60 MB），合計約 12.1 GB。
+      - --kv-pool-gb=13
+      # fit floor 不能低於 mem-watchdog 的預設 5。
+      - --fit-floor-gb=5
+      - --mem-watchdog-gb=5
+      - --max-batch=8
+      # 1048571 = 模型原生 262144 x rope yarn 4。兩個 flag 必須成對，少一個會被 clamp 回 262144。
+      - --max-seq-len=1048571
+      - --rope-yarn-factor=4.0
       - --kv-cache=q4k
       - --prefix-cache=on
-      - --prefix-ckpt-mem-gb=4
+      # 兩個 GPU 快取都關掉，跨 lane 的 prompt 還原交給 kv-spill。
+      - --prefix-ckpt-mem-gb=0
+      - --prefix-pool-gb=0
+      # pool 關掉後這個 floor 只剩 turn-resume 在用；預設 20 會讓 0.89 GiB 的 state 被判定沒空間。
+      # 跟 --fit-floor-gb 對齊成 5。
+      - --prefix-pool-floor-gb=5
+      - --kv-spill=/spill
+      - --kv-spill-gb=40
+      # 閒置時先把回覆按下一輪格式 prefill 進 lane，下一輪只讀新增的 turn。
+      # 會自動開 --turn-resume，每 lane 多一份 recurrent state（8 lane 約 0.93 GB）。
+      - --next-turn-prefill=on
       - --mtp=auto
       - --spec-lanes-max=auto
       - --lane-pack=on
       - --lane-order=rr
+      # 2-4 個請求忙碌時，複製型請求自己跑 copy 輪。
+      - --copy-span-lanes=on
+      # 複製段落用 chunked prefill 驗證；near-tie 輸出可能不同，複製的文字本身不變。
+      - --copy-span-prefill=on
+      # 正常結束後保留 lane 20s，同一個對話回來直接命中 prefix。
+      - --lane-reserve=20
       - --prefill-chunk=4095
       - --prefill-interleave=1
       - --ple-ram=ssd
-      # v0.7.9 的 EXL3 sync 還沒接上 --gpu-wait，目前無效果；留著等上游修好會自動生效。
+      # v0.8.1 已把 EXL3 的 stream wait 全部接上 --gpu-wait，不再只是預留。
       - --gpu-wait=hybrid
+      - --image-max-edge=1600
       - --model-name=model
       # image 沒有 curl，開機版號檢查本來就靜默；明寫避免以後裝 curl 時多出網路等待。
       - --no-update-check
